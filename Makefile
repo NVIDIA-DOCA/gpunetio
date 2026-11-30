@@ -90,6 +90,7 @@ LIB_FULL_NAME := $(LIB_BASENAME).$(LIB_VER)
 LIBS := $(LIB_DIR)/$(LIB_BASENAME) $(LIB_DIR)/$(LIB_BASENAME).$(MAJOR_VER) $(LIB_DIR)/$(LIB_BASENAME).$(VER)
 
 LIBSRCS := doca_verbs_dev.cpp doca_verbs_qp.cpp doca_verbs_cq.cpp doca_verbs_device_attr.cpp doca_verbs_umem.cpp doca_verbs_srq.cpp doca_verbs_uar.cpp doca_gpunetio.cpp doca_gpunetio_log.cpp doca_gpunetio_high_level.cpp doca_gpunetio_gdrcopy.cpp doca_gpunetio_signal_map.cpp
+LIBSRCS += gpu_dev_compat/doca_gpunetio_dev_compat.cpp gpu_dev_compat/doca_gpunetio_dev_verbs_v1.cpp
 ifeq ($(USE_CUDA_WRAPPER), 1)
 LIBSRCS += doca_gpunetio_cuda_wrapper.cpp
 CXXFLAGS += -DDOCA_GPUNETIO_USE_CUDA_WRAPPER
@@ -156,6 +157,8 @@ install_src:
 	install -m 644 $(wildcard $(INC_DIR)/*.h $(INC_DIR)/*.cuh) $(SRC_INSTALL_DIR)/$(INC_DIR)/
 	install -m 755 $(SCRIPT_DIR)/configure $(SRC_INSTALL_DIR)/$(SCRIPT_DIR)/
 	install -m 644 $(wildcard $(SRC_DIR)/*.cpp $(SRC_DIR)/*.hpp $(SRC_DIR)/*.h $(SRC_DIR)/*.cu) $(SRC_INSTALL_DIR)/src/
+	install -d $(SRC_INSTALL_DIR)/src/gpu_dev_compat
+	install -m 644 $(wildcard $(SRC_DIR)/gpu_dev_compat/*.cpp $(SRC_DIR)/gpu_dev_compat/*.hpp $(SRC_DIR)/gpu_dev_compat/*.h) $(SRC_INSTALL_DIR)/src/gpu_dev_compat/
 	install -d $(SRC_INSTALL_DIR)/$(TEST_SRC_DIR) $(SRC_INSTALL_DIR)/$(PERF_SRC_DIR) $(SRC_INSTALL_DIR)/$(API_SRC_DIR) $(SRC_INSTALL_DIR)/$(TEST_UTIL_DIR)
 
 install_examples: examples
@@ -204,6 +207,7 @@ else
 $(LIBOBJS): $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp lib_configure
 endif
 	@ echo "Compiling $< -> $@"
+	@ mkdir -p $(@D)
 	$(CXX) $(LIB_CXXFLAGS) -c $< -o $@ -I$(INC_DIR) -I$(CUDA_HOME)/include -fPIC
 
 lib_configure:

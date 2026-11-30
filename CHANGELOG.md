@@ -1,5 +1,9 @@
 # Changelog
 
+## [main]
+
+- No changes.
+
 ## [5.0.0]
 
 ### Added
@@ -19,6 +23,8 @@
 - Added the `gpunetio_verbs_put_signal_bw` and `gpunetio_verbs_put_signal_lat` examples, bandwidth and ping-pong latency benchmarks using the high-level `doca_gpu_dev_verbs_put_signal` operation. The bandwidth example server validates the data and logs the sum of its signal values. In warp scope (`-e 1`) only lane 0 of each warp signals.
 - Added the `doca_gpu_dev_verbs_put_signal_warp` implementation: each lane posts its RDMA Write, and lane 0 posts a single RDMA Atomic Fetch-Add for the warp, with its own signal arguments. Every lane returns the ticket of that RDMA Atomic, so that waiting on any lane's ticket covers the whole put with signal. A lane with a size of 0 posts a NOP instead of its RDMA Write, as in `doca_gpu_dev_verbs_put_signal_thread`.
 - Added `DOCA_GPUNETIO_VERBS_USE_CCC_ATOMIC_ADD` to enable(1)/disable(0) the use of `cuda::atomic_ref` instead of `atomicAdd` in `doca_gpu_dev_verbs_atomic_add` functions. `atomicAdd` should result in a more efficient SASS code than `cuda::atomic_ref`, thus `DOCA_GPUNETIO_VERBS_USE_CCC_ATOMIC_ADD` is disabled by default.
+- Backward Compatibility Layer: Added `_ver` entry points that take the device code version and export the QP block in the layout that device code reads. Device code older than 4.0.0 is still supported; unsupported configurations are refused with `DOCA_ERROR_NOT_SUPPORTED`.
+
 
 ### Changed
 
