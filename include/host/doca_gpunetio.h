@@ -137,9 +137,9 @@ struct doca_gpu_verbs_qp {
     uint64_t rq_dbr_pi;      // RQ DBR producer index.
     __be32 *rq_dbrec_cpu;    // RQ DBR host-resident CPU-proxy DBR or through the GDRCopy alias of a
                              // GPU-resident DBR.
-    doca_error_t rq_fatal_status;           // Last error code seen on the RQ.
-    bool monitored_by;  // Whether the QP is monitored by a service.
-    uint64_t rq_dbr_pi_shadow;  // rq_dbr_pi last written to rq_dbrec_cpu.
+    doca_error_t rq_fatal_status;  // Last error code seen on the RQ.
+    bool monitored_by;             // Whether the QP is monitored by a service.
+    uint64_t rq_dbr_pi_shadow;     // rq_dbr_pi last written to rq_dbrec_cpu.
 };
 
 /**

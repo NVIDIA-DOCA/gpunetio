@@ -130,10 +130,16 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_put_warp(
     wqe_idx = base_wqe_idx + lane_idx;
     wqe_ptr = doca_gpu_dev_verbs_get_wqe_ptr(qp, wqe_idx);
 
-    doca_gpu_dev_verbs_wqe_prepare_write(
-        qp, wqe_ptr, wqe_idx, DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE,
-        doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, cq_type>(qp, code_opt), 0,
-        raddr.addr, raddr.key, laddr.addr, laddr.key, size);
+    [[likely]] if (size > 0) {
+        doca_gpu_dev_verbs_wqe_prepare_write(
+            qp, wqe_ptr, wqe_idx, DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE,
+            doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, cq_type>(qp, code_opt), 0,
+            raddr.addr, raddr.key, laddr.addr, laddr.key, size);
+    } else {
+        doca_gpu_dev_verbs_wqe_prepare_nop(
+            qp, wqe_ptr, wqe_idx,
+            doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, cq_type>(qp, code_opt));
+    }
 
     __syncwarp();
     if (lane_idx == 0) {
@@ -189,20 +195,20 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_put(
         qp, raddr, laddr, size, &ticket, code_opt);
 }
 
-/* **************************************** PUT IMMEDIATE **************************************** */
+/* **************************************** PUT IMMEDIATE ****************************************
+ */
 
 template <enum doca_gpu_dev_verbs_signal_op sig_op>
 __device__ static __forceinline__ uint32_t doca_gpu_dev_verbs_pack_signal_imm(uint32_t sig_id,
                                                                               uint16_t sig_val) {
     DOCA_GPUNETIO_VERBS_ASSERT(sig_id <= DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK);
 
-    const uint32_t immediate =
-        (((uint32_t)sig_op & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_OP_MASK)
-         << DOCA_GPUNETIO_VERBS_SIGNAL_IMM_OP_SHIFT) |
-        (((uint32_t)sig_id & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK)
-         << DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_SHIFT) |
-        (((uint32_t)sig_val & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_MASK)
-         << DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT);
+    const uint32_t immediate = (((uint32_t)sig_op & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_OP_MASK)
+                                << DOCA_GPUNETIO_VERBS_SIGNAL_IMM_OP_SHIFT) |
+                               (((uint32_t)sig_id & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK)
+                                << DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_SHIFT) |
+                               (((uint32_t)sig_val & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_MASK)
+                                << DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT);
 
     return immediate;
 }
@@ -247,9 +253,8 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_put_immediate_thread(
         doca_gpu_dev_verbs_wqe_prepare_write(
             qp, wqe_ptr, wqe_idx, opcode,
             doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, cq_type>(qp, code_opt),
-            is_last ? immediate : 0,
-            raddr.addr + (i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE), raddr.key,
-            laddr.addr + (i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE), laddr.key, size_);
+            is_last ? immediate : 0, raddr.addr + (i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE),
+            raddr.key, laddr.addr + (i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE), laddr.key, size_);
         remaining_size -= size_;
     }
 
@@ -633,7 +638,8 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_p_signal(
         qp, raddr, value, sig_raddr, sig_laddr, sig_val, &ticket, code_opt);
 }
 
-/* ************************************* PUT INLINE IMMEDIATE ************************************* */
+/* ************************************* PUT INLINE IMMEDIATE *************************************
+ */
 
 /* Single inline RDMA_WRITE_IMM WQE: value lands at raddr, sig_id and sig_val are packed in the
  * immediate. Consumes one receive WQE on the target QP. */
@@ -1032,10 +1038,16 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_get_warp(
 
     wqe_idx = base_wqe_idx + lane_idx;
     wqe_ptr = doca_gpu_dev_verbs_get_wqe_ptr(qp, wqe_idx);
-    doca_gpu_dev_verbs_wqe_prepare_read(
-        qp, wqe_ptr, wqe_idx,
-        doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, cq_type>(qp, code_opt),
-        raddr.addr, raddr.key, laddr.addr, laddr.key, size);
+    [[likely]] if (size > 0) {
+        doca_gpu_dev_verbs_wqe_prepare_read(
+            qp, wqe_ptr, wqe_idx,
+            doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, cq_type>(qp, code_opt),
+            raddr.addr, raddr.key, laddr.addr, laddr.key, size);
+    } else {
+        doca_gpu_dev_verbs_wqe_prepare_nop(
+            qp, wqe_ptr, wqe_idx,
+            doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, cq_type>(qp, code_opt));
+    }
     __syncwarp();
 
     if (lane_idx == 0) {

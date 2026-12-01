@@ -431,13 +431,17 @@ doca_error_t gpunetio_verbs_write_bw(cudaStream_t stream, struct doca_gpu_dev_ve
  * @dst_buf_mkey [in]: Destination GPU data buffer memory key
  * @nic_handler [in]: Type of NIC handler
  * @is_client [in]: This kernel should act like the client (true) or server (false)
+ * @qp_in_shared_memory [in]: The kernel copies the QP to shared memory and back to qp at the end
+ * (true), or works on qp in GPU global memory (false), as the software-emulated no DBR mode needs.
+ * A build with DOCA_GPUNETIO_VERBS_USE_LDG always works on qp in GPU global memory
  * @return: DOCA_SUCCESS on success and DOCA_ERROR otherwise
  */
 doca_error_t gpunetio_verbs_write_lat(
     cudaStream_t stream, struct doca_gpu_dev_verbs_qp *qp, uint32_t start_iters, uint32_t num_iters,
     uint32_t cuda_blocks, uint32_t cuda_threads, uint32_t data_size, uint8_t *local_poll_buf,
     uint32_t local_poll_mkey, uint8_t *local_post_buf, uint32_t local_post_mkey, uint8_t *dst_buf,
-    uint32_t dst_buf_mkey, enum doca_gpu_dev_verbs_nic_handler nic_handler, bool is_client);
+    uint32_t dst_buf_mkey, enum doca_gpu_dev_verbs_nic_handler nic_handler, bool is_client,
+    bool qp_in_shared_memory);
 
 /*
  * Launch a CUDA kernel with to measure One-Sided Put Shared QP bandwidth

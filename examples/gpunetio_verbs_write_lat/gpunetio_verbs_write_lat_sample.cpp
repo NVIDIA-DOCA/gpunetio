@@ -265,6 +265,7 @@ doca_error_t verbs_server(struct verbs_config *cfg) {
     pthread_t thread_id;
     struct cpu_proxy_args args = {};
     bool cpu_proxy_thread = false;
+    bool qp_in_shared_memory = true;
     struct doca_gpu_dev_verbs_qp *qp_gpu;
     int ret;
 
@@ -350,6 +351,13 @@ doca_error_t verbs_server(struct verbs_config *cfg) {
      * DBR mode (-r 2). It starts after doca_gpu_verbs_get_qp_dev(), which sets up what the thread
      * reads in that mode.
      */
+    /*
+     * The kernel keeps the QP in shared memory, except with the software-emulated no DBR mode,
+     * whose CPU thread reads the SQ producer index from the QP in GPU global memory.
+     */
+    qp_in_shared_memory = resources.qp->qp_gverbs->send_dbr_mode_ext !=
+                          DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_SW_EMULATED;
+
     if (resources.qp->qp_gverbs->cpu_proxy) {
         args.qp_cpu = resources.qp->qp_gverbs;
         args.qp_cpu_companion = NULL;
@@ -383,7 +391,7 @@ doca_error_t verbs_server(struct verbs_config *cfg) {
             htobe32(resources.local_poll_mr[idx]->lkey), resources.local_post_buf[idx],
             htobe32(resources.local_post_mr[idx]->lkey),
             (uint8_t *)(resources.remote_data_buf[idx]), htobe32(resources.remote_data_mkey[idx]),
-            resources.nic_handler, false);
+            resources.nic_handler, false, qp_in_shared_memory);
         if (status != DOCA_SUCCESS) {
             DOCA_LOG(LOG_ERR, "Function gpunetio_verbs_write_lat failed: %d", status);
             goto stop_thread;
@@ -403,7 +411,7 @@ doca_error_t verbs_server(struct verbs_config *cfg) {
             htobe32(resources.local_poll_mr[idx]->lkey), resources.local_post_buf[idx],
             htobe32(resources.local_post_mr[idx]->lkey),
             (uint8_t *)(resources.remote_data_buf[idx]), htobe32(resources.remote_data_mkey[idx]),
-            resources.nic_handler, false);
+            resources.nic_handler, false, qp_in_shared_memory);
         if (status != DOCA_SUCCESS) {
             DOCA_LOG(LOG_ERR, "Function gpunetio_verbs_write_lat failed: %d", status);
             goto stop_thread;
@@ -479,6 +487,7 @@ doca_error_t verbs_client(struct verbs_config *cfg) {
     pthread_t thread_id;
     struct cpu_proxy_args args = {};
     bool cpu_proxy_thread = false;
+    bool qp_in_shared_memory = true;
     struct doca_gpu_dev_verbs_qp *qp_gpu;
     int ret;
 
@@ -564,6 +573,13 @@ doca_error_t verbs_client(struct verbs_config *cfg) {
      * DBR mode (-r 2). It starts after doca_gpu_verbs_get_qp_dev(), which sets up what the thread
      * reads in that mode.
      */
+    /*
+     * The kernel keeps the QP in shared memory, except with the software-emulated no DBR mode,
+     * whose CPU thread reads the SQ producer index from the QP in GPU global memory.
+     */
+    qp_in_shared_memory = resources.qp->qp_gverbs->send_dbr_mode_ext !=
+                          DOCA_GPUNETIO_VERBS_SEND_DBR_MODE_EXT_NO_DBR_SW_EMULATED;
+
     if (resources.qp->qp_gverbs->cpu_proxy) {
         args.qp_cpu = resources.qp->qp_gverbs;
         args.qp_cpu_companion = NULL;
@@ -597,7 +613,7 @@ doca_error_t verbs_client(struct verbs_config *cfg) {
             htobe32(resources.local_poll_mr[idx]->lkey), resources.local_post_buf[idx],
             htobe32(resources.local_post_mr[idx]->lkey),
             (uint8_t *)(resources.remote_data_buf[idx]), htobe32(resources.remote_data_mkey[idx]),
-            resources.nic_handler, true);
+            resources.nic_handler, true, qp_in_shared_memory);
         if (status != DOCA_SUCCESS) {
             DOCA_LOG(LOG_ERR, "Function gpunetio_verbs_write_lat failed: %d", status);
             goto stop_thread;
@@ -617,7 +633,7 @@ doca_error_t verbs_client(struct verbs_config *cfg) {
             htobe32(resources.local_poll_mr[idx]->lkey), resources.local_post_buf[idx],
             htobe32(resources.local_post_mr[idx]->lkey),
             (uint8_t *)(resources.remote_data_buf[idx]), htobe32(resources.remote_data_mkey[idx]),
-            resources.nic_handler, true);
+            resources.nic_handler, true, qp_in_shared_memory);
         if (status != DOCA_SUCCESS) {
             DOCA_LOG(LOG_ERR, "Function gpunetio_verbs_write_lat failed: %d", status);
             goto stop_thread;

@@ -11,6 +11,14 @@
  * doca_gpu_verbs_service_set_signal_map() - reads the map without a lock. The caller owns the
  * map's lifecycle: it must not register, unregister, or destroy while a signal may be delivered
  * into the map.
+ *
+ * Delivery keeps each signal's running total (its shadow) on the host, and is its only writer. The
+ * GPU resets a signal with doca_gpu_dev_verbs_signal_reset() and the queue returned by
+ * doca_gpu_verbs_signal_map_get_gpu_reset_queue(): it zeroes the slot and waits for delivery to
+ * zero the shadow. Either reset requires that no update to the signal is in flight. Between resets
+ * a signal must be updated by only one kind of operation: immediate adds, immediate sets, or NIC
+ * atomics. A signal that never receives an immediate update has no shadow to zero: the GPU may
+ * reset it with an empty queue, which needs no map and never waits on the CPU.
  */
 
 #ifndef DOCA_GPUNETIO_SIGNAL_H
@@ -34,9 +42,35 @@ typedef uint64_t doca_gpu_verbs_signal_value_t;
 struct doca_gpu_verbs_signal_map;
 
 /**
+ * Report whether the CPU can deliver signals carried by RDMA Write with Immediate, and optionally
+ * whether it can do so for data-direct QPs.
+ *
+ * This is the check doca_gpu_verbs_signal_map_create() makes: it returns DOCA_ERROR_NOT_SUPPORTED
+ * when out_supported is false. When out_data_direct_supported is false,
+ * doca_gpu_verbs_rq_progress() returns DOCA_ERROR_NOT_SUPPORTED for data-direct QPs.
+ *
+ * The data-direct check probes the CUDA device current on the calling host thread, the same way
+ * doca_gpu_verbs_signal_map_create() does.
+ *
+ * @param [out] out_supported
+ * True if the CPU can deliver Write with Immediate signals.
+ * @param [out] out_data_direct_supported
+ * Optional. True if the CPU can also deliver them for data-direct QPs on the current device.
+ * Pass NULL to skip the probe.
+ *
+ * @return
+ * DOCA_SUCCESS - in case of success.
+ * doca_error code - in case of failure:
+ * - DOCA_ERROR_INVALID_VALUE - if out_supported is NULL.
+ */
+doca_error_t doca_gpu_verbs_signal_is_cpu_progress_imm_supported(bool *out_supported,
+                                                                 bool *out_data_direct_supported);
+
+/**
  * Create an empty signal map.
  *
- * Allocates no GPU memory: slots arrive at registration.
+ * Slots arrive at registration. The map allocates only its device reset queue: one 64 KiB GPU page,
+ * mapped through GDRCopy, and a small pinned host buffer.
  *
  * The CUDA device current on the calling host thread defines the device for this map. The library
  * does not retain or validate the cudaContext. The application must make that same context current.
@@ -88,7 +122,7 @@ doca_error_t doca_gpu_verbs_signal_map_create(struct doca_gpu_verbs_signal_map *
  * doca_error code - in case of failure:
  * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received or sig_id is out of range.
  * - DOCA_ERROR_IN_USE - if sig_id or gpu_addr is already registered.
- * - DOCA_ERROR_NO_MEMORY - if the entry could not be recorded.
+ * - DOCA_ERROR_NO_MEMORY - if the entry could not be allocated.
  * - DOCA_ERROR_DRIVER - if the slot could not be zeroed, or its page could not be pinned and
  *   mapped for the host.
  */
@@ -122,7 +156,7 @@ doca_error_t doca_gpu_verbs_signal_register(struct doca_gpu_verbs_signal_map *ma
  * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received, min_sig_id is greater than
  *   max_sig_id, or max_sig_id is out of range.
  * - DOCA_ERROR_IN_USE - if any id or slot in the range is already registered.
- * - DOCA_ERROR_NO_MEMORY - if the entries could not be recorded.
+ * - DOCA_ERROR_NO_MEMORY - if the entries could not be allocated.
  * - DOCA_ERROR_DRIVER - if the slots could not be zeroed, or a page could not be pinned and
  *   mapped for the host.
  */
@@ -157,7 +191,7 @@ doca_error_t doca_gpu_verbs_signal_unregister(struct doca_gpu_verbs_signal_map *
 
 /**
  * Unregister a contiguous range of signal ids.
- * 
+ *
  * Every id in the range must be registered. If any id is missing, nothing is unregistered.
  *
  * Not thread-safe. The delivery rules of doca_gpu_verbs_signal_unregister() apply to every id in
@@ -200,6 +234,29 @@ doca_error_t doca_gpu_verbs_signal_unregister_range(struct doca_gpu_verbs_signal
 doca_error_t doca_gpu_verbs_signal_reset(struct doca_gpu_verbs_signal_map *map, uint32_t sig_id);
 
 /**
+ * Get the GPU view of the map's device reset queue, so the GPU can reset any of the map's signals
+ * with doca_gpu_dev_verbs_signal_reset(). Its pointers are for device code only; the host must not
+ * dereference them.
+ *
+ * The library owns the queue. It stays valid until the map is destroyed. A device reset blocks
+ * until the map is progressed, with no timeout, and every device reset must have returned before
+ * the map is destroyed.
+ *
+ * Allowed while the map is attached.
+ *
+ * @param [in] map
+ * @param [out] out_queue
+ * The queue, to pass by value to the kernel.
+ *
+ * @return
+ * DOCA_SUCCESS - in case of success.
+ * doca_error code - in case of failure:
+ * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
+ */
+doca_error_t doca_gpu_verbs_signal_map_get_gpu_reset_queue(
+    struct doca_gpu_verbs_signal_map *map, struct doca_gpu_dev_verbs_signal_reset_queue *out_queue);
+
+/**
  * Destroy an empty signal map.
  *
  * Every signal must be unregistered first: the map refuses to tear down while ids are still
@@ -209,6 +266,16 @@ doca_error_t doca_gpu_verbs_signal_reset(struct doca_gpu_verbs_signal_map *map, 
  * doca_gpu_verbs_service_set_signal_map(service, NULL) or doca_gpu_verbs_destroy_service() first.
  * Delivering into a destroyed map is a use-after-free.
  *
+ * No doca_gpu_dev_verbs_signal_reset() may be waiting on the map: destroy frees the reset queue the
+ * GPU polls. Every device reset must have returned, for example because the kernels that reset
+ * signals have completed.
+ *
+ * Destroy serves any device resets already posted to the queue, and refuses to tear down if a
+ * device reset has taken a ticket but not yet posted its request. This is a best-effort check, not
+ * a guarantee: destroy cannot tell whether a served reset has seen its acknowledgement and
+ * returned, and cannot see a reset that starts after the check. The caller must wait for every
+ * kernel that may reset the map's signals to complete before calling destroy.
+ *
  * @param [in] map
  * Map to destroy. Must have no registered signals left.
  *
@@ -216,14 +283,16 @@ doca_error_t doca_gpu_verbs_signal_reset(struct doca_gpu_verbs_signal_map *map, 
  * DOCA_SUCCESS - in case of success.
  * doca_error code - in case of failure:
  * - DOCA_ERROR_INVALID_VALUE - if an invalid input had been received.
- * - DOCA_ERROR_BAD_STATE - if any signal is still registered.
+ * - DOCA_ERROR_BAD_STATE - if any signal is still registered, or a device reset has taken a ticket
+ *   but not yet posted its request.
  */
 doca_error_t doca_gpu_verbs_signal_map_destroy(struct doca_gpu_verbs_signal_map *map);
 
 /**
  * Drain completed RDMA_WRITE_WITH_IMM receives from a QP's RQ into a signal map.
  *
- * Polls up to 64 CQEs from the QP's receive CQ and applies each immediate to the map. It neither
+ * Serves the map's pending device resets from doca_gpu_dev_verbs_signal_reset(), then polls up
+ * to 64 CQEs from the QP's receive CQ and applies each immediate to the map. It neither
  * fences nor writes the RQ doorbell record: after each sweep in which any call set out_progressed,
  * call doca_gpu_verbs_rq_commit_fence(), doca_gpu_verbs_rq_commit_dbr() on each QP of the sweep,
  * then doca_gpu_verbs_rq_commit_fence() again. Until then the signal values may not be visible to
@@ -245,7 +314,7 @@ doca_error_t doca_gpu_verbs_signal_map_destroy(struct doca_gpu_verbs_signal_map 
  * @param [in] map
  * Map that receives the signals.
  * @param [out] out_progressed
- * Optional. Set to true if at least one CQE was consumed.
+ * Optional. Set to true if at least one CQE was consumed or one device reset was served.
  *
  * @return
  * DOCA_SUCCESS - in case of success.

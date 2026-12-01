@@ -146,7 +146,7 @@ struct doca_gpu_verbs_qp_list_hl {
     struct doca_gpu_verbs_umem_hl *cq_dbr_umem;
     struct doca_gpu_verbs_umem_hl *sq_umem;
     struct doca_gpu_verbs_umem_hl *sq_dbr_umem;
-    struct doca_gpu_verbs_umem_hl *rq_cq_umem;     
+    struct doca_gpu_verbs_umem_hl *rq_cq_umem;
     struct doca_gpu_verbs_umem_hl *rq_cq_dbr_umem;
 };
 
@@ -157,8 +157,8 @@ struct doca_gpu_verbs_qp_group_list_hl {
     struct doca_gpu_verbs_umem_hl *cq_dbr_umem;
     struct doca_gpu_verbs_umem_hl *sq_umem;
     struct doca_gpu_verbs_umem_hl *sq_dbr_umem;
-    struct doca_gpu_verbs_umem_hl *rq_cq_umem;     
-    struct doca_gpu_verbs_umem_hl *rq_cq_dbr_umem; 
+    struct doca_gpu_verbs_umem_hl *rq_cq_umem;
+    struct doca_gpu_verbs_umem_hl *rq_cq_dbr_umem;
 };
 
 /**

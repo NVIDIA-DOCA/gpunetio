@@ -158,6 +158,87 @@ static doca_error_t priv_signal_device_needs_mcst(bool *needs_mcst) {
     return DOCA_SUCCESS;
 }
 
+static void priv_signal_reset_queue_destroy(struct doca_gpu_verbs_signal_map *map) {
+    if (map->reset_gdr_mh != nullptr)
+        doca_gpu_gdrcopy_destroy_mapping(map->reset_gdr_mh, map->reset_cpu_base,
+                                         DOCA_GPUNETIO_VERBS_SIGNAL_PAGE_SIZE);
+    if (map->reset_gpu_alloc != nullptr) cudaFree(map->reset_gpu_alloc);
+    if (map->reset_requests != nullptr) cudaFreeHost(map->reset_requests);
+    map->reset_gdr_mh = nullptr;
+    map->reset_gpu_alloc = nullptr;
+    map->reset_requests = nullptr;
+}
+
+static doca_error_t priv_signal_reset_queue_create(struct doca_gpu_verbs_signal_map *map) {
+    const size_t requests_size = DOCA_GPUNETIO_VERBS_SIGNAL_RESET_QUEUE_SIZE * sizeof(uint64_t);
+    void *requests = nullptr;
+    void *gpu_requests = nullptr;
+    void *gpu_alloc = nullptr;
+    uintptr_t page_base = 0;
+    int ret = 0;
+
+    cudaError_t cuda_status = DOCA_VERBS_CUDA_CALL_CLEAR_ERROR(
+        cudaHostAlloc(&requests, requests_size, cudaHostAllocMapped | cudaHostAllocPortable));
+    if (cuda_status != cudaSuccess) {
+        DOCA_LOG(LOG_ERR, "Failed to allocate the signal reset queue in pinned host memory");
+        return DOCA_ERROR_NO_MEMORY;
+    }
+    memset(requests, 0, requests_size);
+    map->reset_requests = (uint64_t *)requests;
+
+    cuda_status =
+        DOCA_VERBS_CUDA_CALL_CLEAR_ERROR(cudaHostGetDevicePointer(&gpu_requests, requests, 0));
+    if (cuda_status != cudaSuccess) goto driver_error;
+
+    /* GDRCopy maps whole 64 KiB GPU pages, so over-allocate and align. */
+    cuda_status = DOCA_VERBS_CUDA_CALL_CLEAR_ERROR(
+        cudaMalloc(&gpu_alloc, DOCA_GPUNETIO_VERBS_SIGNAL_PAGE_SIZE * 2));
+    if (cuda_status != cudaSuccess) {
+        DOCA_LOG(LOG_ERR, "Failed to allocate GPU memory for the signal reset queue");
+        priv_signal_reset_queue_destroy(map);
+        return DOCA_ERROR_NO_MEMORY;
+    }
+    map->reset_gpu_alloc = gpu_alloc;
+    page_base = ((uintptr_t)gpu_alloc + DOCA_GPUNETIO_VERBS_SIGNAL_PAGE_SIZE - 1) &
+                ~(uintptr_t)DOCA_GPUNETIO_VERBS_SIGNAL_PAGE_OFFSET;
+
+    cuda_status = DOCA_VERBS_CUDA_CALL_CLEAR_ERROR(
+        cudaMemset((void *)page_base, 0, DOCA_GPUNETIO_VERBS_SIGNAL_PAGE_SIZE));
+    if (cuda_status != cudaSuccess) goto driver_error;
+    cuda_status = DOCA_VERBS_CUDA_CALL_CLEAR_ERROR(cudaStreamSynchronize(0));
+    if (cuda_status != cudaSuccess) goto driver_error;
+
+    ret = doca_gpu_gdrcopy_create_mapping((void *)page_base, DOCA_GPUNETIO_VERBS_SIGNAL_PAGE_SIZE,
+                                          false, &map->reset_gdr_mh, &map->reset_cpu_base);
+    if (ret != 0) {
+        DOCA_LOG(LOG_ERR, "Failed to map the signal reset queue page at %lx, error %d", page_base,
+                 ret);
+        map->reset_gdr_mh = nullptr;
+        goto driver_error;
+    }
+
+    map->reset_acks_cpu = (volatile uint32_t *)((uint8_t *)map->reset_cpu_base +
+                                                DOCA_GPUNETIO_VERBS_SIGNAL_RESET_ACKS_OFFSET);
+    map->reset_queue.requests = (uint64_t *)gpu_requests;
+    map->reset_queue.tail = (uint32_t *)page_base;
+    map->reset_queue.acks = (uint32_t *)(page_base + DOCA_GPUNETIO_VERBS_SIGNAL_RESET_ACKS_OFFSET);
+    map->reset_head = 0;
+    return DOCA_SUCCESS;
+
+driver_error:
+    priv_signal_reset_queue_destroy(map);
+    return DOCA_ERROR_DRIVER;
+}
+
+static struct doca_gpu_verbs_signal_entry *priv_signal_lookup(
+    const struct doca_gpu_verbs_signal_map *map, uint32_t sig_id) {
+    if (sig_id >= DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS) return nullptr;
+    const struct doca_gpu_verbs_signal_lookup_block *lookup_block =
+        map->lookup_blocks[sig_id >> DOCA_GPUNETIO_VERBS_SIGNAL_LOOKUP_BLOCK_SHIFT];
+    if (lookup_block == nullptr) return nullptr;
+    return lookup_block->entries[sig_id & (DOCA_GPUNETIO_VERBS_SIGNAL_LOOKUP_BLOCK_SIZE - 1)];
+}
+
 /* The caller holds the lifecycle lock and has already checked that sig_id and the slot are free. */
 static doca_error_t priv_signal_entry_add(struct doca_gpu_verbs_signal_map *map, uint32_t sig_id,
                                           doca_gpu_verbs_signal_value_t *gpu_addr) {
@@ -248,6 +329,16 @@ out:
     return supported;
 }
 
+doca_error_t doca_gpu_verbs_signal_is_cpu_progress_imm_supported(bool *out_supported,
+                                                                 bool *out_data_direct_supported) {
+    if (out_supported == nullptr) return DOCA_ERROR_INVALID_VALUE;
+
+    *out_supported = doca_gpu_gdrcopy_is_supported();
+    if (out_data_direct_supported != nullptr)
+        *out_data_direct_supported = *out_supported && priv_signal_map_probe_data_direct();
+    return DOCA_SUCCESS;
+}
+
 doca_error_t doca_gpu_verbs_signal_map_create(struct doca_gpu_verbs_signal_map **out_map) {
     if (out_map == nullptr) return DOCA_ERROR_INVALID_VALUE;
 
@@ -279,6 +370,15 @@ doca_error_t doca_gpu_verbs_signal_map_create(struct doca_gpu_verbs_signal_map *
         return DOCA_ERROR_NO_MEMORY;
     }
 
+    status = priv_signal_reset_queue_create(map);
+    if (status != DOCA_SUCCESS) {
+        delete map->entries;
+        delete map->pages;
+        delete map->registered_slots;
+        free(map);
+        return status;
+    }
+
     *out_map = map;
     return DOCA_SUCCESS;
 }
@@ -291,8 +391,7 @@ doca_error_t doca_gpu_verbs_signal_register(struct doca_gpu_verbs_signal_map *ma
         return DOCA_ERROR_INVALID_VALUE;
 
     signal_map_lifecycle_guard lifecycle_guard;
-    if (map->entries->count(sig_id) != 0 ||
-        map->registered_slots->count((uintptr_t)gpu_addr) != 0)
+    if (map->entries->count(sig_id) != 0 || map->registered_slots->count((uintptr_t)gpu_addr) != 0)
         return DOCA_ERROR_IN_USE;
 
     cudaError_t cuda_status = DOCA_VERBS_CUDA_CALL_CLEAR_ERROR(
@@ -340,10 +439,10 @@ doca_error_t doca_gpu_verbs_signal_register_range(struct doca_gpu_verbs_signal_m
         status = priv_signal_entry_add(map, min_sig_id + i, gpu_addr + i);
         if (status != DOCA_SUCCESS) {
             for (uint32_t j = 0; j < i; ++j) (void)priv_signal_entry_remove(map, min_sig_id + j);
-            return status;
+            break;
         }
     }
-    return DOCA_SUCCESS;
+    return status;
 }
 
 doca_error_t doca_gpu_verbs_signal_unregister(struct doca_gpu_verbs_signal_map *map,
@@ -393,10 +492,54 @@ doca_error_t doca_gpu_verbs_signal_reset(struct doca_gpu_verbs_signal_map *map, 
     return DOCA_SUCCESS;
 }
 
+doca_error_t doca_gpu_verbs_signal_map_get_gpu_reset_queue(
+    struct doca_gpu_verbs_signal_map *map,
+    struct doca_gpu_dev_verbs_signal_reset_queue *out_queue) {
+    if (map == nullptr || out_queue == nullptr) return DOCA_ERROR_INVALID_VALUE;
+    *out_queue = map->reset_queue;
+    return DOCA_SUCCESS;
+}
+
+bool priv_signal_reset_progress(struct doca_gpu_verbs_signal_map *map) {
+    uint32_t handled = 0;
+    while (handled < DOCA_GPUNETIO_VERBS_SIGNAL_RESET_QUEUE_SIZE) {
+        const uint32_t ticket = map->reset_head + handled;
+        const uint32_t index = ticket & (DOCA_GPUNETIO_VERBS_SIGNAL_RESET_QUEUE_SIZE - 1);
+        const uint64_t request = __atomic_load_n(&map->reset_requests[index], __ATOMIC_ACQUIRE);
+        const uint32_t lap_check = ((ticket >> DOCA_GPUNETIO_VERBS_SIGNAL_RESET_QUEUE_SHIFT) + 1)
+                                   << DOCA_GPUNETIO_VERBS_SIGNAL_RESET_CHECK_SHIFT;
+        const uint32_t low = (uint32_t)request;
+        if ((uint32_t)(request >> 32) != ticket + 1 ||
+            (low & ~DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK) != lap_check)
+            break;
+
+        /* Acknowledge unregistered ids too, so the GPU never waits on them. */
+        struct doca_gpu_verbs_signal_entry *entry =
+            priv_signal_lookup(map, low & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK);
+        if (entry != nullptr) entry->shadow = 0;
+        map->reset_acks_cpu[index] = ticket + 1;
+        ++handled;
+    }
+    if (handled == 0) return false;
+
+    map->reset_head += handled;
+    doca_internal_wc_store_fence();
+    return true;
+}
+
+static bool priv_signal_reset_queue_empty(struct doca_gpu_verbs_signal_map *map) {
+    (void)priv_signal_reset_progress(map);
+    const uint32_t outstanding = *(const volatile uint32_t *)map->reset_cpu_base - map->reset_head;
+    if (outstanding == 0) return true;
+    DOCA_LOG(LOG_ERR, "Signal map has %u device resets in progress", outstanding);
+    return false;
+}
+
 doca_error_t doca_gpu_verbs_signal_map_destroy(struct doca_gpu_verbs_signal_map *map) {
     if (map == nullptr) return DOCA_ERROR_INVALID_VALUE;
     signal_map_lifecycle_guard lifecycle_guard;
     if (!map->entries->empty()) return DOCA_ERROR_BAD_STATE;
+    if (!priv_signal_reset_queue_empty(map)) return DOCA_ERROR_BAD_STATE;
 
     if (map->dropped_signals != 0)
         DOCA_LOG(LOG_WARNING, "Signal map dropped %lu signals over its lifetime",
@@ -417,6 +560,7 @@ doca_error_t doca_gpu_verbs_signal_map_destroy(struct doca_gpu_verbs_signal_map 
     }
 
     priv_signal_lookup_destroy(map);
+    priv_signal_reset_queue_destroy(map);
     delete map->entries;
     delete map->pages;
     delete map->registered_slots;
@@ -440,7 +584,8 @@ doca_error_t priv_signal_map_apply(struct doca_gpu_verbs_signal_map *map, uint32
     const uint16_t sig_val =
         (imm >> DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT) & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_MASK;
 
-    if (sig_op != DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD && sig_op != DOCA_GPUNETIO_VERBS_SIGNAL_OP_SET) {
+    if (sig_op != DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD &&
+        sig_op != DOCA_GPUNETIO_VERBS_SIGNAL_OP_SET) {
         map->dropped_signals++;
         if (!map->dropped_op_logged) {
             map->dropped_op_logged = true;
@@ -450,12 +595,7 @@ doca_error_t priv_signal_map_apply(struct doca_gpu_verbs_signal_map *map, uint32
         return DOCA_SUCCESS;
     }
 
-    struct doca_gpu_verbs_signal_lookup_block *lookup_block =
-        map->lookup_blocks[sig_id >> DOCA_GPUNETIO_VERBS_SIGNAL_LOOKUP_BLOCK_SHIFT];
-    struct doca_gpu_verbs_signal_entry *entry =
-        lookup_block == nullptr
-            ? nullptr
-            : lookup_block->entries[sig_id & (DOCA_GPUNETIO_VERBS_SIGNAL_LOOKUP_BLOCK_SIZE - 1)];
+    struct doca_gpu_verbs_signal_entry *entry = priv_signal_lookup(map, sig_id);
     if (entry == nullptr) {
         map->dropped_signals++;
         if (!map->dropped_unregistered_logged) {
@@ -479,17 +619,18 @@ doca_error_t priv_signal_map_apply(struct doca_gpu_verbs_signal_map *map, uint32
 
     if (map->needs_mcst) (void)READ_ONCE(*(volatile uint8_t *)cpu_alias);
 
+    const doca_gpu_verbs_signal_value_t shadow = entry->shadow;
     const doca_gpu_verbs_signal_value_t new_value =
         sig_op == DOCA_GPUNETIO_VERBS_SIGNAL_OP_SET
             ? (doca_gpu_verbs_signal_value_t)sig_val
-            : entry->shadow + (doca_gpu_verbs_signal_value_t)sig_val;
-    if (sig_op == DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD && new_value < entry->shadow &&
-        !map->wrapped_logged) {
+            : shadow + (doca_gpu_verbs_signal_value_t)sig_val;
+    if (sig_op == DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD && new_value < shadow && !map->wrapped_logged) {
         map->wrapped_logged = true;
         DOCA_LOG(LOG_WARNING, "Signal id %u wrapped its %u-bit slot", sig_id,
                  (unsigned int)(DOCA_GPUNETIO_VERBS_SIGNAL_SLOT_SIZE * 8));
     }
     entry->shadow = new_value;
     *cpu_alias = new_value;
+    use_data_direct ? doca_internal_memory_fence() : doca_internal_wc_store_fence();
     return DOCA_SUCCESS;
 }

@@ -74,10 +74,10 @@ __global__ void put_signal_bw(struct doca_gpu_dev_verbs_qp *qp, uint32_t num_ite
     }
 
     // Poll CQE to ensure writes are ok
-	__syncthreads();
-	if (threadIdx.x == 0)
-		doca_gpu_dev_verbs_wait<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
-					DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO>(qp);
+    __syncthreads();
+    if (threadIdx.x == 0)
+        doca_gpu_dev_verbs_wait<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
+                                DOCA_GPUNETIO_VERBS_NIC_HANDLER_AUTO>(qp);
 }
 
 /*

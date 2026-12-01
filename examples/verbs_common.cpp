@@ -774,10 +774,15 @@ doca_error_t destroy_verbs_resources(struct verbs_resources *resources) {
     if (resources->comp_channel != NULL) {
         status = doca_verbs_comp_channel_destroy(resources->comp_channel);
         if (status != DOCA_SUCCESS) {
+            /*
+             * The channel is still alive and its handle valid, e.g. DOCA_ERROR_AGAIN in DOCA SDK
+             * mode while CQs are still bound to it: keep the handle.
+             */
             DOCA_LOG(LOG_ERR, "Failed to destroy doca verbs comp_channel: %d", status);
             if (result == DOCA_SUCCESS) result = status;
+        } else {
+            resources->comp_channel = NULL;
         }
-        resources->comp_channel = NULL;
     }
 
     if (resources->verbs_ah_attr != NULL) {

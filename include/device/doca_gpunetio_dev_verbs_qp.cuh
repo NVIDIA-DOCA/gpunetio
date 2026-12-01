@@ -430,10 +430,18 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_ring_db(
 
 #ifdef DOCA_GPUNETIO_VERBS_HAS_TMA_COPY
 /**
- * @brief Ring the BF (BlueFlame). Requires shared memory.
+ * @brief Ring the BF (BlueFlame): copy the 64-byte WQE from shared memory to the BlueFlame
+ * register with a bulk copy, and wait for the copy to complete.
+ *
+ * Before the copy, the function issues a release fence with scope sync_scope, which orders the
+ * prior writes of the caller before the BlueFlame write at that scope: SYS for the system, GPU
+ * (the default) for the GPU, CTA for the thread block only, and THREAD not at all. A caller passing
+ * CTA or THREAD must itself order the writes that the NIC reads, such as the WQE in the send queue,
+ * before the call.
  *
  * @param qp - Queue Pair (QP)
- * @param wqe - WQE to be ringed. This buffer must be in shared memory.
+ * @param wqe_ptr - WQE to be ringed. It must be in shared memory and 16-byte aligned, as the bulk
+ * copy requires, while the WQE type itself is only 8-byte aligned.
  */
 template <enum doca_gpu_dev_verbs_sync_scope sync_scope = DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_ring_bf(
@@ -442,17 +450,28 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_ring_bf(
     uint64_t *wqe = (uint64_t *)wqe_ptr;
 
     doca_gpu_dev_verbs_fence_release<sync_scope>();
+    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
     asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], 64;"
                  :
                  : "l"(bf_ptr), "l"(wqe));
+    asm volatile("cp.async.bulk.commit_group;" : : : "memory");
+    asm volatile("cp.async.bulk.wait_group 0;" : : : "memory");
 }
 #endif
 
 /**
- * @brief Ring the BF (BlueFlame). Requires at least 8 threads in the warp.
+ * @brief Ring the BF (BlueFlame) with a warp: lanes 0-7 each write 8 bytes of the 64-byte WQE to
+ * the BlueFlame register. All 32 threads of the warp must call this function together, with the
+ * same qp and wqe_ptr, as it synchronizes the full warp.
+ *
+ * Before the BlueFlame write, lane 0 issues a release fence with scope sync_scope, which orders the
+ * prior writes of the warp before the BlueFlame write at that scope: SYS for the system, GPU (the
+ * default) for the GPU, CTA for the thread block only, and THREAD not at all. A caller passing CTA
+ * or THREAD must itself order the writes that the NIC reads, such as the WQE in the send queue,
+ * before the call: the warp synchronization doesn't replace that fence.
  *
  * @param qp - Queue Pair (QP)
- * @param wqe - WQE to be ringed
+ * @param wqe_ptr - WQE to be ringed
  */
 template <enum doca_gpu_dev_verbs_sync_scope sync_scope = DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU>
 __device__ static __forceinline__ void doca_gpu_dev_verbs_ring_bf_warp(
@@ -461,6 +480,7 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_ring_bf_warp(
     uint64_t *bf_ptr = (uint64_t *)qp->sq_db;
     uint64_t *wqe = (uint64_t *)wqe_ptr;
 
+    __syncwarp();
     if (lane_id == 0) doca_gpu_dev_verbs_fence_release<sync_scope>();
     __syncwarp();
 
@@ -485,7 +505,8 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_ring_proxy(
         proxy_ptr_aref.store(prod_idx, cuda::memory_order_relaxed);
         WRITE_ONCE(*proxy_ptr, prod_idx);
     } else {
-        proxy_ptr_aref.fetch_max(prod_idx, cuda::memory_order_relaxed);
+        asm volatile("red.relaxed.sys.global.max.u64 [%0], %1;" ::"l"(proxy_ptr), "l"(prod_idx)
+                     : "memory");
     }
 }
 
@@ -553,11 +574,22 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit_db(
 /**
  * @brief Submit a work request to the NIC using the BlueFlame protocol.
  * This function requires a single thread. Users must pass a pointer to a WQE stored in shared
- * memory. Hopper or a newer generation is required to leaverage the BlueFlame protocol.
+ * memory. Hopper or a newer generation is required to leverage the BlueFlame protocol; older GPUs
+ * ring the regular doorbell instead.
+ *
+ * The same WQE must also be written in the send queue, at the entry that
+ * doca_gpu_dev_verbs_get_wqe_ptr() returns for its index: on older GPUs the NIC fetches it from
+ * there, and with BlueFlame the NIC can also fetch it from there instead of using the copy, once
+ * the doorbell record advances.
+ *
+ * The release fence before the BlueFlame write has scope sync_scope, as described for
+ * doca_gpu_dev_verbs_ring_bf(): with CTA or THREAD, the caller must itself order the writes that
+ * the NIC reads before the call.
  *
  * @param qp - Queue Pair (QP)
  * @param prod_index - Producer index
- * @param smem_wqe - WQE to be submitted directly to the NIC. The buffer must be in shared memory.
+ * @param smem_wqe - WQE to be submitted directly to the NIC. The buffer must be in shared memory
+ * and 16-byte aligned.
  */
 template <enum doca_gpu_dev_verbs_resource_sharing_mode resource_sharing_mode =
               DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU,
@@ -587,8 +619,17 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit_bf(
 
 /**
  * @brief Submit all the WQEs up to the given producer index to the NIC using the BlueFlame
- * protocol. This function must be called by all threads in the warp. At least 8 threads are
- * required.
+ * protocol. All 32 threads of the warp must call this function together, with the same qp,
+ * prod_index and wqe, so that they all take the same branch: it synchronizes the full warp, and
+ * lanes 0-7 write the WQE to the BlueFlame register.
+ *
+ * If wqe isn't the send queue entry itself, the same WQE must also be written there, at the entry
+ * that doca_gpu_dev_verbs_get_wqe_ptr() returns for its index: the NIC can fetch it from there
+ * instead of using the BlueFlame copy, once the doorbell record advances.
+ *
+ * The release fence before the BlueFlame write has scope sync_scope, as described for
+ * doca_gpu_dev_verbs_ring_bf_warp(): with CTA or THREAD, the caller must itself order the writes
+ * that the NIC reads before the call.
  *
  * @param qp - Queue Pair (QP)
  * @param prod_index - Producer index
@@ -601,7 +642,7 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit_bf_warp(
     struct doca_gpu_dev_verbs_qp *qp, uint64_t prod_index, struct doca_gpu_dev_verbs_wqe *wqe,
     uint32_t code_opt = DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT) {
     unsigned int lane_id = doca_gpu_dev_verbs_get_lane_id();
-    unsigned long long int old_prod_index;
+    unsigned long long int old_prod_index = 0;
     if (lane_id == 0) {
         doca_gpu_dev_verbs_lock<resource_sharing_mode>(&qp->sq_lock);
         old_prod_index =
@@ -611,7 +652,7 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_submit_bf_warp(
     __syncwarp();
     old_prod_index = __shfl_sync(0xFFFFFFFF, old_prod_index, 0);
     if (old_prod_index < prod_index) {
-        doca_gpu_dev_verbs_ring_bf_warp(qp, wqe);
+        doca_gpu_dev_verbs_ring_bf_warp<sync_scope>(qp, wqe);
         __syncwarp();
         if (lane_id == 0) {
             doca_priv_gpu_dev_verbs_update_dbr<DOCA_GPUNETIO_VERBS_QP_SQ>(qp, prod_index);
@@ -807,8 +848,7 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_prepare_inl_rdma_write
     struct doca_gpu_dev_verbs_qp *qp, struct doca_gpu_dev_verbs_wqe *wqe_ptr,
     const uint16_t wqe_idx, enum doca_gpu_dev_verbs_wqe_ctrl_flags ctrl_flags, const uint64_t raddr,
     const uint32_t rkey, const uint32_t bytes,
-    const uint32_t opcode = DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE,
-    const uint32_t immediate = 0) {
+    const uint32_t opcode = DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE, const uint32_t immediate = 0) {
     int ds;
     struct doca_gpunetio_ib_mlx5_wqe_ctrl_seg cseg;
     struct doca_gpunetio_ib_mlx5_wqe_raddr_seg rseg;
@@ -821,9 +861,8 @@ __device__ static __forceinline__ void doca_gpu_dev_verbs_prepare_inl_rdma_write
 
     assert(bytes <= DOCA_GPUNETIO_VERBS_MAX_INLINE_SIZE);
 
-    cseg.opmod_idx_opcode =
-        doca_gpu_dev_verbs_bswap32(((uint32_t)wqe_idx << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) |
-                                   opcode);
+    cseg.opmod_idx_opcode = doca_gpu_dev_verbs_bswap32(
+        ((uint32_t)wqe_idx << DOCA_GPUNETIO_VERBS_WQE_IDX_SHIFT) | opcode);
     cseg.qpn_ds =
         doca_gpu_dev_verbs_bswap32(doca_gpu_dev_verbs_load_const(&qp->sq_num_shift8) | ds);
     cseg.fm_ce_se = ctrl_flags;

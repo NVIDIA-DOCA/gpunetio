@@ -511,17 +511,13 @@ static doca_error_t create_cq(doca_gpu_t *gpu_dev, doca_dev_t *net_dev, struct i
                 (*umem_dev_ptr), (void *)(cq_ring_haddr), external_umem_size, cudaMemcpyDefault));
             if (status_cuda != cudaSuccess) {
                 DOCA_LOG(LOG_ERR, "Failed to cudaMempy gpu cq cq ring buffer ret %d", status_cuda);
+                status = DOCA_ERROR_DRIVER;
                 goto destroy_resources;
             }
         }
 
         free(cq_ring_haddr);
         cq_ring_haddr = nullptr;
-
-        if (status_cuda != cudaSuccess) {
-            status = DOCA_ERROR_DRIVER;
-            goto destroy_resources;
-        }
     }
 
     status = doca_verbs_cq_attr_set_external_umem(verbs_cq_attr, cq_umem_to_use, cq_umem_offset);
@@ -608,10 +604,6 @@ destroy_resources:
                 DOCA_LOG(LOG_ERR, "Failed to destroy gpu ring buffer umem");
         }
 
-        if (cq_ring_haddr) {
-            free(cq_ring_haddr);
-        }
-
         if (gpu_umem_dev_ptr != 0) {
             tmp_status = doca_gpu_mem_free(gpu_dev, gpu_umem_dev_ptr);
             if (tmp_status != DOCA_SUCCESS)
@@ -675,8 +667,8 @@ static doca_error_t create_host_cq(doca_gpu_t *gpu_dev, doca_dev_t *net_dev, uin
 
         /* The DBR slice is taken only after the SDK accepts it, so the offset passed here must be
          * the one the next suballocation returns. */
-        status = doca_verbs_cq_attr_set_external_dbr_umem(verbs_cq_attr, shared_cq_dbr_umem->umem,
-                                                          (uint64_t)shared_cq_dbr_umem->next_offset);
+        status = doca_verbs_cq_attr_set_external_dbr_umem(
+            verbs_cq_attr, shared_cq_dbr_umem->umem, (uint64_t)shared_cq_dbr_umem->next_offset);
         if (status == DOCA_SUCCESS) {
             status = suballoc_from_umem_hl(shared_cq_dbr_umem,
                                            align_up_uint32(DBR_SIZE, priv_get_page_size()),
@@ -710,7 +702,8 @@ static doca_error_t create_host_cq(doca_gpu_t *gpu_dev, doca_dev_t *net_dev, uin
             goto destroy_resources;
         }
 
-        status = doca_verbs_umem_create(net_dev, gpu_dev, cq_ring, cq_ring_size, IBV_ACCESS_LOCAL_WRITE,
+        status =
+            doca_verbs_umem_create(net_dev, gpu_dev, cq_ring, cq_ring_size, IBV_ACCESS_LOCAL_WRITE,
                                    DOCA_VERBS_DMABUF_INVALID_FD, 0, &cq_umem);
         if (status != DOCA_SUCCESS) {
             DOCA_LOG(LOG_ERR, "Failed to create umem for the host CQ ring");

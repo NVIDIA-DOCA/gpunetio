@@ -47,6 +47,7 @@
 .idea
 .vscode
 .ccls-cache
+.cache/
 
 # tarballs
 *.tar

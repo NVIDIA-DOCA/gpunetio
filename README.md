@@ -59,6 +59,9 @@ A GPU data path phase, where a CUDA kernel is launched and GPUNetIO CUDA functio
 6. Connect QPs with remote peers using `doca_verbs_qp_modify`.
 7. Export QPs and CQs to GPU memory using: `doca_gpu_verbs_export_cq` and `doca_gpu_verbs_export_qp`
 
+The GPUNetIO host API isn't designed to be thread-safe: don't call host functions from several threads at once unless their documentation allows it.
+`DOCA_LOG`, which the control path functions use to report errors, can be called from several threads at once, but that applies to logging only (see [Enable logs](#enable-logs)).
+
 ### Data Path Workflow
 1. Launch a GPU kernel
 2. Post work requests using:
@@ -91,6 +94,26 @@ An example to build and install library and examples for Hopper GPU with `sm_90`
 make install install_examples PREFIX=/path/to/directory/install CUDA_ARCH=90
 ```
 
+## Code formatting
+
+Check all tracked C/C++ and CUDA source and header files before pushing:
+
+```bash
+python3 scripts/format.py --check
+```
+
+To fix formatting failures, run:
+
+```bash
+python3 scripts/format.py --fix
+```
+
+The script uses `.clang-format` and reuses clang-format from `PATH` when its version
+is exactly 18.1.8. Otherwise, it installs the pinned version into `.cache/` on first
+use. It requires Python 3.7 or newer with pip and venv support, Git, and access to
+the Python package index when installation is needed. Newly created files must
+be added with `git add` to be included.
+
 ## Enable logs
 
 Logs are managed by macro `DOCA_LOG`, relying on `syslog` with different log levels:
@@ -106,6 +129,9 @@ Logs are managed by macro `DOCA_LOG`, relying on `syslog` with different log lev
 
 By default, the `EMERG` level (0) is set. To print the `DOCA_LOG` with higher level, please set the `DOCA_GPUNETIO_LOG`
 environment variable to the right level number.
+It must be a whole number from 0 to 7, as any other value selects the default level 0, and it's read once, at the first `DOCA_LOG` call of the process.
+
+`DOCA_LOG` can be called from several threads of a process at once, and the writes of concurrent calls don't interleave.
 
 ## Enable SDK mode
 

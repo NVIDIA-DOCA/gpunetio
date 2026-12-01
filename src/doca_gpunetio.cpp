@@ -1600,6 +1600,10 @@ doca_error_t doca_gpu_verbs_rq_progress(struct doca_gpu_verbs_qp *qp,
     if (qp == nullptr || map == nullptr || qp->cq_rq == nullptr || qp->rq_dbrec_cpu == nullptr)
         return DOCA_ERROR_INVALID_VALUE;
 
+    if (priv_signal_reset_pending(map) && priv_signal_reset_progress(map) &&
+        out_progressed != nullptr)
+        *out_progressed = true;
+
     const doca_error_t fatal_status = qp->rq_fatal_status;
     if (fatal_status != DOCA_SUCCESS) return fatal_status;
 
@@ -1610,8 +1614,7 @@ doca_error_t doca_gpu_verbs_rq_progress(struct doca_gpu_verbs_qp *qp,
         return DOCA_ERROR_NOT_SUPPORTED;
     }
 
-    status = doca_verbs_cq_get_wq(qp->cq_rq, &cq_rq_cqe_haddr, &cq_rq_cqe_num,
-                                  &cq_rq_cqe_size);
+    status = doca_verbs_cq_get_wq(qp->cq_rq, &cq_rq_cqe_haddr, &cq_rq_cqe_num, &cq_rq_cqe_size);
     if (status != DOCA_SUCCESS) return status;
     if (cq_rq_cqe_haddr == nullptr || cq_rq_cqe_num == 0 ||
         (cq_rq_cqe_num & (cq_rq_cqe_num - 1)) != 0 ||
@@ -1627,8 +1630,7 @@ doca_error_t doca_gpu_verbs_rq_progress(struct doca_gpu_verbs_qp *qp,
     while (consumed < max_batch) {
         const uint64_t cqe_ci = qp->cq_rq_cqe_ci + consumed;
         struct doca_gpunetio_ib_mlx5_cqe64 *cqe =
-            (struct doca_gpunetio_ib_mlx5_cqe64 *)cq_rq_cqe_haddr +
-            (cqe_ci & (cq_rq_cqe_num - 1));
+            (struct doca_gpunetio_ib_mlx5_cqe64 *)cq_rq_cqe_haddr + (cqe_ci & (cq_rq_cqe_num - 1));
 
         /* The NIC DMAs this word last, so acquire makes the rest of the CQE safe to read. */
         const uint32_t cqe_ctrl_be =
@@ -1638,8 +1640,7 @@ doca_error_t doca_gpu_verbs_rq_progress(struct doca_gpu_verbs_qp *qp,
         const bool cqe_owner = (op_own & DOCA_GPUNETIO_IB_MLX5_CQE_OWNER_MASK) != 0;
         const bool expected_cqe_owner = (cqe_ci & cq_rq_cqe_num) != 0;
 
-        if (cqe_opcode == DOCA_GPUNETIO_IB_MLX5_CQE_INVALID ||
-            cqe_owner != expected_cqe_owner)
+        if (cqe_opcode == DOCA_GPUNETIO_IB_MLX5_CQE_INVALID || cqe_owner != expected_cqe_owner)
             break;
 
         if (cqe_opcode == DOCA_GPUNETIO_IB_MLX5_CQE_RESP_ERR) {
@@ -1656,8 +1657,7 @@ doca_error_t doca_gpu_verbs_rq_progress(struct doca_gpu_verbs_qp *qp,
             break;
         }
 
-        status = priv_signal_map_apply(map, le32toh(cqe->imm_inval_pkey),
-                                       qp->enable_data_direct);
+        status = priv_signal_map_apply(map, le32toh(cqe->imm_inval_pkey), qp->enable_data_direct);
         if (status != DOCA_SUCCESS) break;
 
         ++consumed;
@@ -1738,8 +1738,7 @@ static void *priv_service_mainloop(void *args) {
             progressed |= rq_progressed;
             rq_sweep_progressed |= rq_progressed;
             ++rq_rounds;
-        } while (rq_progressed &&
-                 rq_rounds < DOCA_GPUNETIO_VERBS_RQ_MAX_ROUNDS_PER_SWEEP);
+        } while (rq_progressed && rq_rounds < DOCA_GPUNETIO_VERBS_RQ_MAX_ROUNDS_PER_SWEEP);
 
         if (rq_sweep_progressed) {
             doca_gpu_verbs_rq_commit_fence(service->use_strong_fence);
@@ -1878,8 +1877,7 @@ doca_error_t doca_gpu_verbs_destroy_service(doca_gpu_verbs_service_t service) {
 
     pthread_rwlock_wrlock(&service_->service_lock);
     for (auto qp : *service_->qps) {
-        if (qp->cq_rq != nullptr && qp->monitored_by)
-            qp->monitored_by = false;
+        if (qp->cq_rq != nullptr && qp->monitored_by) qp->monitored_by = false;
     }
     pthread_rwlock_unlock(&service_->service_lock);
 
