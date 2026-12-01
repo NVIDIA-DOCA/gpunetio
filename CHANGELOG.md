@@ -5,7 +5,6 @@
 ### Added
 
 - Added the RDMA Write with Immediate mode (`-w 1`) to the `gpunetio_verbs_put_signal_bw` and `gpunetio_verbs_put_signal_lat` examples: each message is a `doca_gpu_dev_verbs_put_immediate` whose immediate carries a signal id, the receiving peer creates a rank-local signal map and registers its signals into it, and a service monitoring the QP drains its receive queue into the map. The QPs are created with a receive queue, their signals are GPU memory slots with no memory region, and they retry RNR indefinitely while the service of the peer returns the receive credits. The bandwidth example registers one signal per CUDA thread and message size with `doca_gpu_verbs_signal_register_range()`, the latency example one signal per message size with `doca_gpu_verbs_signal_register()`. The bandwidth server keeps its service running until every signal reaches its final value, within a 10 second timeout, as the client completing its writes doesn't mean the service has delivered their signals, and then checks the value of each signal.
-- Backward Compatibility Layer: Added `_ver` entry points that take the device code version and export the QP block in the layout that device code reads. Device code older than 4.0.0 is still supported; unsupported configurations are refused with `DOCA_ERROR_NOT_SUPPORTED`.
 
 ## [5.0.0]
 
@@ -26,6 +25,8 @@
 - Added the `gpunetio_verbs_put_signal_bw` and `gpunetio_verbs_put_signal_lat` examples, bandwidth and ping-pong latency benchmarks using the high-level `doca_gpu_dev_verbs_put_signal` operation. The bandwidth example server validates the data and logs the sum of its signal values. In warp scope (`-e 1`) only lane 0 of each warp signals.
 - Added the `doca_gpu_dev_verbs_put_signal_warp` implementation: each lane posts its RDMA Write, and lane 0 posts a single RDMA Atomic Fetch-Add for the warp, with its own signal arguments. Every lane returns the ticket of that RDMA Atomic, so that waiting on any lane's ticket covers the whole put with signal. A lane with a size of 0 posts a NOP instead of its RDMA Write, as in `doca_gpu_dev_verbs_put_signal_thread`.
 - Added `DOCA_GPUNETIO_VERBS_USE_CCC_ATOMIC_ADD` to enable(1)/disable(0) the use of `cuda::atomic_ref` instead of `atomicAdd` in `doca_gpu_dev_verbs_atomic_add` functions. `atomicAdd` should result in a more efficient SASS code than `cuda::atomic_ref`, thus `DOCA_GPUNETIO_VERBS_USE_CCC_ATOMIC_ADD` is disabled by default.
+- Backward Compatibility Layer: Added `_ver` entry points that take the device code version and export the QP block in the layout that device code reads. Device code older than 4.0.0 is still supported; unsupported configurations are refused with `DOCA_ERROR_NOT_SUPPORTED`.
+
 
 ### Changed
 
@@ -39,6 +40,7 @@
 - Updated the examples to validate their command-line values and to check, when the peers connect, that both run the same example with the same number of iterations and CUDA threads.
 - Updated the put/write bandwidth example servers to validate the received data once the client reports that all its runs have completed, instead of waiting for ctrl+c. A client that closes the connection without reporting it, for example on an error, fails the server.
 - Updated the put bandwidth example kernel to wait for the last put only, instead of polling the completion of every put.
+- QP attribute `log_ack_req_freq` set to 8 instead of 0
 
 ### Fixed
 
