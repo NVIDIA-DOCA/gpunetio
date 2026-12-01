@@ -2,7 +2,9 @@
 
 ## [main]
 
-- No changes.
+### Added
+
+- Added the RDMA Write with Immediate mode (`-w 1`) to the `gpunetio_verbs_put_signal_bw` and `gpunetio_verbs_put_signal_lat` examples: each message is a `doca_gpu_dev_verbs_put_immediate` whose immediate carries a signal id, the receiving peer creates a rank-local signal map and registers its signals into it, and a service monitoring the QP drains its receive queue into the map. The QPs are created with a receive queue, their signals are GPU memory slots with no memory region, and they retry RNR indefinitely while the service of the peer returns the receive credits. The bandwidth example registers one signal per CUDA thread and message size with `doca_gpu_verbs_signal_register_range()`, the latency example one signal per message size with `doca_gpu_verbs_signal_register()`. The bandwidth server keeps its service running until every signal reaches its final value, within a 10 second timeout, as the client completing its writes doesn't mean the service has delivered their signals, and then checks the value of each signal.
 
 ## [5.0.0]
 
